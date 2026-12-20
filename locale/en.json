@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Ark image generation",
-    "description": "Generate or edit images from prompts in DSH with the generate_image tool. Uses Volcengine Ark Seedream models and the DSH ARK_API_KEY credential, saves results to the workspace, and shows them in chat. The default is Seedream-5.5; layer decomposition and streaming are not exposed. Prompts, reference images, and parameters are sent to Ark; successful output images are billed per image, and some models bill input reference images separately (see Ark pricing)."
+    "description": "Generate or edit images from prompts in DSH with the generate_image tool. Uses Volcengine Ark Seedream models and the DSH ARK_API_KEY credential, saves results to the workspace, and shows them in chat. The default image model (Seedream-5.5 out of the box) can be changed on the plugin settings page; layer decomposition and streaming are not exposed. Prompts, reference images, and parameters are sent to Ark; successful output images are billed per image, and some models bill input reference images separately (see Ark pricing)."
   }
 }

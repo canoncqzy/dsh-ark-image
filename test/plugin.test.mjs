@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import vm from 'node:vm'
 import * as plugin from '../index.js'
 
 const API_URL = 'https://ark.cn-beijing.volces.com/api/v3/images/generations'
@@ -63,7 +64,7 @@ function makeHarness(cwd, options = {}) {
       },
     },
   }
-  plugin.apply(ctx, {}, {
+  plugin.apply(ctx, options.config ?? {}, {
     request: options.request ?? ((url, init) => globalThis.fetch(url, init)),
     ...(options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
   })
@@ -233,6 +234,138 @@ test('默认 Seedream-5.5 文生图：请求体、文件落盘、附件与渲染
   })
   assert.equal(JSON.stringify(result).includes('unit-test-key'), false)
   assert.equal(JSON.stringify(rendered).includes('unit-test-key'), false)
+})
+
+test('导出可热更新的插件配置 schema，默认模型可在运行时切换', async (t) => {
+  const schema = plugin.Config.toJSON()
+  const field = Object.values(schema.refs).find(ref => ref.type === 'string' && ref.meta?.default === DEFAULT_MODEL)
+  assert.ok(field, 'Config 应包含带出厂默认值的 defaultModel 字段')
+  assert.equal(field.meta.volatile, true)
+  const resolved = plugin.Config({})
+  assert.equal(typeof resolved.defaultModel.get, 'function')
+  assert.equal(resolved.defaultModel.get(), DEFAULT_MODEL)
+
+  const cwd = await makeTempDir(t)
+  let current = 'doubao-seedream-5-0-pro-260628'
+  const harness = makeHarness(cwd, { config: { defaultModel: { get: () => current } } })
+  const bodies = []
+  installFetch(t, async (_url, init) => {
+    bodies.push(JSON.parse(init.body))
+    return jsonResponse(successPayload())
+  })
+
+  await harness.tool.execute({ prompt: '使用设置里的默认模型' }, makeExec())
+  assert.equal(bodies[0].model, 'doubao-seedream-5-0-pro-260628')
+  assert.equal(harness.tool.presentCall({ prompt: '卡片预览' }).rawInput.model, 'doubao-seedream-5-0-pro-260628')
+  assert.match(harness.tool.presentCall({ prompt: '卡片预览' }).title, /Seedream-5\.0/)
+
+  // 配置热更新后，下一次调用和展示卡片立即使用新模型。
+  current = 'doubao-seedream-4-0-20260415'
+  await harness.tool.execute({ prompt: '切换后的默认模型' }, makeExec())
+  assert.equal(bodies[1].model, 'doubao-seedream-4-0-20260415')
+  assert.equal(harness.tool.presentCall({ prompt: '卡片预览' }).rawInput.model, 'doubao-seedream-4-0-20260415')
+  assert.equal(harness.tool.presentCall({ prompt: '卡片预览' }).title, '生成图片 · Seedream-4.0')
+
+  // 显式传入的 model 仍然优先于设置。
+  current = 'doubao-seedream-5-5-261028'
+  await harness.tool.execute({ prompt: '显式指定', model: 'doubao-seedream-5-0-flash-260915' }, makeExec())
+  assert.equal(bodies[2].model, 'doubao-seedream-5-0-flash-260915')
+  assert.equal(harness.tool.presentCall({ prompt: '显式指定', model: 'ep-custom' }).rawInput.model, 'ep-custom')
+
+  // 空白或非法配置回退到出厂默认模型，不发出空 model。
+  current = '   '
+  await harness.tool.execute({ prompt: '空白配置回退' }, makeExec())
+  assert.equal(bodies[3].model, DEFAULT_MODEL)
+  assert.equal(harness.tool.presentCall(null).rawInput.model, DEFAULT_MODEL)
+  current = 42
+  await harness.tool.execute({ prompt: '非字符串配置回退' }, makeExec())
+  assert.equal(bodies[4].model, DEFAULT_MODEL)
+
+  // 兼容非 volatile 的普通字符串配置（例如直接调用 apply 的测试或旧配置）。
+  let plainBody
+  const plain = makeHarness(cwd, {
+    config: { defaultModel: ' ep-plain-123 ' },
+    async request(_url, init) {
+      plainBody = JSON.parse(init.body)
+      return jsonResponse(successPayload())
+    },
+  })
+  await plain.tool.execute({ prompt: '自定义 Endpoint' }, makeExec())
+  assert.equal(plainBody.model, 'ep-plain-123')
+})
+
+test('客户端模块注册插件行配置插槽并导出中英文摘要', async () => {
+  let loaded
+  const styles = []
+  const document = {
+    querySelector: () => null,
+    createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
+    head: { appendChild(tag) { styles.push(tag) } },
+  }
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  vm.runInNewContext(source, {
+    window: { __ModuleLoader__: { load(module) { loaded = module } } },
+    document,
+    console,
+  }, { filename: 'client.js' })
+  assert.ok(loaded, 'client.js 应通过 window.__ModuleLoader__.load 注册模块')
+  assert.equal(loaded.id, 'dsh-ark-image')
+
+  const React = { createElement(type, props, ...children) { return { type, props, children } } }
+  const client = loaded.factory(name => {
+    assert.equal(name, 'react')
+    return React
+  })
+  assert.deepEqual(Array.from(client.inject), ['slots', 'locale'])
+
+  let registeredLocale
+  let registeredSlot
+  let slotName
+  let slotInjector
+  const ctx = {
+    effect(fn) {
+      const dispose = fn()
+      return () => { if (typeof dispose === 'function') dispose() }
+    },
+    locale: {
+      register(ns, data) {
+        registeredLocale = { ns, data }
+        return () => {}
+      },
+      bind() {
+        return key => (registeredLocale?.data.zh[key] ?? key)
+      },
+    },
+    slots: {
+      inject(name, fn) {
+        slotName = name
+        slotInjector = fn
+        return () => {}
+      },
+      register(definition, component) {
+        registeredSlot = { ...definition, component }
+        return () => {}
+      },
+    },
+  }
+  client.apply(ctx)
+  assert.equal(styles.length, 1)
+  assert.equal(styles[0].dataset.plugin, 'dsh-ark-image')
+  assert.match(styles[0].textContent, /\.dshArkImgConfig/)
+  assert.equal(registeredLocale.ns, 'dsh-ark-image')
+  assert.ok(registeredLocale.data.zh['config.title'])
+  assert.ok(registeredLocale.data.en['config.title'])
+  assert.equal(slotName, 'plugins.row.config')
+  slotInjector()
+  assert.equal(registeredSlot.name, 'plugins.row.config')
+  assert.equal(registeredSlot.key, 'dsh-ark-image#ark-image')
+  assert.equal(registeredSlot.locale, 'dsh-ark-image')
+  const injected = registeredSlot.inject()
+  assert.equal(typeof injected.t, 'function')
+  const summary = registeredSlot.component({ view: 'summary', t: injected.t })
+  assert.equal(summary.type, 'span')
+  assert.equal(summary.children[0], '配置默认生图模型')
+  assert.equal(registeredLocale.data.en['config.summary'], 'Configure the default image model')
 })
 
 test('附件服务把预览归一化为 WebP 时，保留本地原图并原样渲染附件', async (t) => {

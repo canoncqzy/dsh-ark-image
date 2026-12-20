@@ -7,11 +7,17 @@ import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { request as httpsRequest } from 'node:https'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import z from '@deepseek-ai/schemastery'
 
 export const name = 'ark-image'
 export const inject = ['tools', 'attachments', 'credentials', 'workingDirectory']
 
 export const DEFAULT_MODEL = 'doubao-seedream-5-5-261028'
+export const Config = z.object({
+  defaultModel: z.string().default(DEFAULT_MODEL)
+    .description('调用 generate_image 且未指定 model 时使用的默认模型 ID 或 Endpoint ID。')
+    .volatile(),
+})
 const API_URL = 'https://ark.cn-beijing.volces.com/api/v3/images/generations'
 const CREDENTIAL_REF = 'ARK_API_KEY'
 const MAX_REFERENCE_IMAGES = 14
@@ -37,6 +43,7 @@ const TOOL_DESCRIPTION = '使用火山方舟 Seedream 模型按提示词生成�
   + '可用模型：默认 Seedream-5.5（doubao-seedream-5-5-261028，单图，最多 10 张参考图，1K–2K 或自定义尺寸，支持透明背景）；'
   + 'Seedream-5.0-pro / flash（doubao-seedream-5-0-pro-260628、doubao-seedream-5-0-flash-260915，单图，最多 10 张参考图）；'
   + 'Seedream-4.0（doubao-seedream-4-0-20260415，单图或组图，最多 14 张参考图，组图见 max_images）。也可传方舟 Endpoint ID。'
+  + '未指定 model 时使用插件设置页中配置的默认模型（出厂为 Seedream-5.5）。'
   + '请在提示词中直接写明需要的宽高比、构图与用途（例如“竖版 9:16 海报”）。'
   + '调用会把提示词与参考图发送到火山方舟；输出图按成功生成的张数计费，Seedream-5.5 的输入参考图与 5.0-pro 第 2 张起的参考图另行计费（以方舟控制台为准）。'
 
@@ -51,7 +58,7 @@ export const PARAMETERS = {
     },
     model: {
       type: 'string',
-      description: '模型 ID 或 Endpoint ID；默认 ' + DEFAULT_MODEL + '。',
+      description: '模型 ID 或 Endpoint ID；省略时使用插件设置页中配置的默认模型（出厂为 ' + DEFAULT_MODEL + '）。',
       default: DEFAULT_MODEL,
     },
     images: {
@@ -406,12 +413,26 @@ async function resolveCwd(ctx, exec) {
   return ctx.workingDirectory.defaultDirectory
 }
 
-async function generate(ctx, args, exec, request = httpsPostJson, requestTimeoutMs = REQUEST_TIMEOUT_MS) {
+function readConfigValue(value) {
+  if (value !== null && typeof value === 'object' && typeof value.get === 'function') {
+    return value.get()
+  }
+  return value
+}
+
+function createDefaultModelGetter(config) {
+  return () => {
+    const value = readConfigValue(config?.defaultModel)
+    return typeof value === 'string' && value.trim() ? value.trim() : DEFAULT_MODEL
+  }
+}
+
+async function generate(ctx, args, exec, request = httpsPostJson, requestTimeoutMs = REQUEST_TIMEOUT_MS, getDefaultModel = () => DEFAULT_MODEL) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw new Error('generate_image 的参数必须是一个对象。')
   }
   const prompt = requiredString(args.prompt, 'prompt')
-  const model = optionalString(args.model, 'model') ?? DEFAULT_MODEL
+  const model = optionalString(args.model, 'model') ?? getDefaultModel()
   const family = modelFamily(model)
 
   const rawImages = args.images === undefined ? [] : args.images
@@ -709,9 +730,11 @@ export function renderToolResult(_args, value) {
   return blocks
 }
 
-function presentCall(args) {
+function presentCall(args, getDefaultModel = () => DEFAULT_MODEL) {
   const input = args && typeof args === 'object' && !Array.isArray(args) ? args : {}
-  const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : DEFAULT_MODEL
+  const configured = typeof getDefaultModel === 'function' ? getDefaultModel() : undefined
+  const fallback = typeof configured === 'string' && configured.trim() ? configured.trim() : DEFAULT_MODEL
+  const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : fallback
   const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
   const references = Array.isArray(input.images) ? input.images.length : 0
   const family = modelFamily(model)
@@ -737,11 +760,12 @@ function presentCall(args) {
   }
 }
 
-export function apply(ctx, _config = {}, options = {}) {
+export function apply(ctx, config = {}, options = {}) {
   const request = typeof options?.request === 'function' ? options.request : httpsPostJson
   const requestTimeoutMs = Number.isFinite(options?.requestTimeoutMs) && options.requestTimeoutMs > 0
     ? options.requestTimeoutMs
     : REQUEST_TIMEOUT_MS
+  const getDefaultModel = createDefaultModelGetter(config)
   const tool = {
     name: 'generate_image',
     description: TOOL_DESCRIPTION,
@@ -752,9 +776,9 @@ export function apply(ctx, _config = {}, options = {}) {
     },
     timeoutMs: TOOL_TIMEOUT_MS,
     isConcurrencySafe: () => true,
-    presentCall,
+    presentCall: args => presentCall(args, getDefaultModel),
     async execute(args, exec) {
-      return generate(ctx, args, exec, request, requestTimeoutMs)
+      return generate(ctx, args, exec, request, requestTimeoutMs, getDefaultModel)
     },
   }
   ctx.effect(() => ctx.tools.register(tool))
