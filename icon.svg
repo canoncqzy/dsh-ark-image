@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <clipPath id="dsh-ark-image-frame">
+      <rect x="6.9" y="10.4" width="20.2" height="17.2" rx="3.1"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#dsh-ark-image-frame)">
+    <rect x="6.9" y="10.4" width="20.2" height="17.2" fill="#EAF1FF"/>
+    <circle cx="14.1" cy="15.6" r="2.3" fill="#F3A83B"/>
+    <path d="M6.9 27.6 14.3 19.8 18.1 23.2 21.7 19.3 27.1 25.5V27.6Z" fill="#2BA69A"/>
+    <path d="M19.2 27.6 22.8 24 25.2 25.7 27.1 24.2V27.6Z" fill="#1C887F"/>
+  </g>
+  <rect x="5.9" y="9.4" width="22.2" height="19.2" rx="4.2" stroke="#4F7CF7" stroke-width="2.2"/>
+  <path d="M29.2 2.8 30.5 5.9 33.6 7.2 30.5 8.5 29.2 11.6 27.9 8.5 24.8 7.2 27.9 5.9Z" fill="#F3A83B"/>
+</svg>
