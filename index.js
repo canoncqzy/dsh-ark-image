@@ -21,26 +21,15 @@ export const Config = z.object({
 const API_URL = 'https://ark.cn-beijing.volces.com/api/v3/images/generations'
 const CREDENTIAL_REF = 'ARK_API_KEY'
 const MAX_REFERENCE_IMAGES = 14
-const MAX_LOCAL_IMAGE_BYTES = 30 * 1024 * 1024
+const MAX_REFERENCE_IMAGE_BYTES = 30 * 1024 * 1024
+const MAX_RESPONSE_BYTES = 512 * 1024 * 1024
 const REQUEST_TIMEOUT_MS = 570_000
 const TOOL_TIMEOUT_MS = 600_000
-
-const MIME_BY_EXT = {
-  jpeg: 'image/jpeg',
-  jpg: 'image/jpeg',
-  png: 'image/png',
-  webp: 'image/webp',
-  bmp: 'image/bmp',
-  tiff: 'image/tiff',
-  tif: 'image/tiff',
-  gif: 'image/gif',
-  heic: 'image/heic',
-  heif: 'image/heif',
-}
+const PREVIEW_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
 
 const TOOL_DESCRIPTION = '使用火山方舟 Seedream 模型按提示词生成图片，或参考已有图片生成、编辑新图。'
   + '生成成功后图片保存到会话工作区，并在结果中作为图片附件显示。'
-  + '可用模型：默认 Seedream-5.5（doubao-seedream-5-5-261028，单图，最多 10 张参考图，1K–2K 或自定义尺寸，支持透明背景）；'
+  + '可用模型：Seedream-5.5（doubao-seedream-5-5-261028，单图，最多 10 张参考图，1K–2K 或自定义尺寸，支持透明背景）；'
   + 'Seedream-5.0-pro / flash（doubao-seedream-5-0-pro-260628、doubao-seedream-5-0-flash-260915，单图，最多 10 张参考图）；'
   + 'Seedream-4.0（doubao-seedream-4-0-20260415，单图或组图，最多 14 张参考图，组图见 max_images）。也可传方舟 Endpoint ID。'
   + '未指定 model 时使用插件设置页中配置的默认模型（出厂为 Seedream-5.5）。'
@@ -59,7 +48,6 @@ export const PARAMETERS = {
     model: {
       type: 'string',
       description: '模型 ID 或 Endpoint ID；省略时使用插件设置页中配置的默认模型（出厂为 ' + DEFAULT_MODEL + '）。',
-      default: DEFAULT_MODEL,
     },
     images: {
       type: 'array',
@@ -118,7 +106,7 @@ export const OUTPUT_SCHEMA = {
         properties: {
           path: { type: 'string', description: '本地原图的绝对路径。' },
           name: { type: 'string', description: '本地原图文件名。' },
-          mediaType: { type: 'string', enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'], description: '会话附件预览的媒体类型（DSH 可能归一化为 WebP/JPEG）；附件保存失败时为本地原图媒体类型。' },
+          mediaType: { type: 'string', enum: [...PREVIEW_MEDIA_TYPES], description: '会话附件预览的媒体类型（DSH 可能归一化为 WebP/JPEG）；附件保存失败时为本地原图媒体类型。' },
           bytes: { type: 'integer', description: '会话附件预览的字节数；附件保存失败时为本地原图字节数。' },
           width: { type: 'integer', description: '会话附件预览的宽度（像素）；附件保存失败时不返回。' },
           height: { type: 'integer', description: '会话附件预览的高度（像素）；附件保存失败时不返回。' },
@@ -199,17 +187,42 @@ function sniffReferenceMime(bytes) {
   return undefined
 }
 
-/** 将本地图片路径转换为 data URL；URL 与 data URL 原样传给方舟。 */
-export async function loadImageReference(reference, cwd) {
+const DATA_URL_PREFIX = /^data:image\/[a-z0-9.+-]+;base64,/i
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/
+
+function normalizeBase64(value) {
+  const normalized = String(value)
+    .replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '')
+    .replace(/\s+/g, '')
+  if (!normalized || normalized.length % 4 !== 0 || !BASE64_PATTERN.test(normalized)) return undefined
+  return normalized
+}
+
+function base64ByteLength(normalized) {
+  const padding = normalized.endsWith('==') ? 2 : normalized.endsWith('=') ? 1 : 0
+  return (normalized.length / 4) * 3 - padding
+}
+
+function parseReferenceDataUrl(raw) {
+  const prefix = DATA_URL_PREFIX.exec(raw)
+  if (!prefix) {
+    throw new Error('data URL 参考图必须采用 data:image/<格式>;base64,<数据> 的格式。')
+  }
+  const base64 = normalizeBase64(raw.slice(prefix[0].length))
+  if (base64 === undefined) throw new Error('data URL 参考图不是合法的 Base64 图片数据。')
+  const byteLength = base64ByteLength(base64)
+  if (byteLength > MAX_REFERENCE_IMAGE_BYTES) throw new Error('参考图超过 30MB 上限：data URL')
+  return { base64, byteLength }
+}
+
+async function loadReference(reference, cwd) {
   const raw = typeof reference === 'string' ? reference.trim() : ''
   if (!raw) throw new Error('images 中的每一项都必须是非空字符串。')
   if (/^data:/i.test(raw)) {
-    if (!/^data:image\/[a-z0-9.+-]+;base64,/i.test(raw)) {
-      throw new Error('data URL 参考图必须采用 data:image/<格式>;base64,<数据> 的格式。')
-    }
-    return raw
+    parseReferenceDataUrl(raw)
+    return { url: raw }
   }
-  if (/^https?:\/\//i.test(raw)) return raw
+  if (/^https?:\/\//i.test(raw)) return { url: raw }
 
   const expanded = raw.startsWith('~/') ? path.join(homedir(), raw.slice(2)) : raw
   const absolute = path.resolve(cwd, expanded)
@@ -221,15 +234,20 @@ export async function loadImageReference(reference, cwd) {
     throw new Error('无法读取参考图 ' + absolute + '：' + (error?.message ?? String(error)))
   }
   if (!info.isFile()) throw new Error('参考图不是普通文件：' + absolute)
-  if (info.size > MAX_LOCAL_IMAGE_BYTES) throw new Error('参考图超过 30MB 上限：' + absolute)
+  if (info.size > MAX_REFERENCE_IMAGE_BYTES) throw new Error('参考图超过 30MB 上限：' + absolute)
   if (info.size === 0) throw new Error('参考图是空文件：' + absolute)
   const bytes = await readFile(absolute)
-  const extension = path.extname(absolute).slice(1).toLowerCase()
-  const mime = sniffReferenceMime(bytes) ?? MIME_BY_EXT[extension]
+  const mime = sniffReferenceMime(bytes)
   if (!mime) {
-    throw new Error('不支持的参考图格式（支持 jpeg/png/webp/bmp/tiff/gif/heic/heif）：' + absolute)
+    throw new Error('参考图的文件内容不是受支持的图片格式（支持 jpeg/png/webp/bmp/tiff/gif/heic/heif）：' + absolute)
   }
-  return 'data:' + mime + ';base64,' + bytes.toString('base64')
+  return { url: 'data:' + mime + ';base64,' + bytes.toString('base64'), bytes }
+}
+
+/** 将本地图片路径转换为 data URL；URL 与 data URL 校验后原样传给方舟。 */
+export async function loadImageReference(reference, cwd) {
+  const loaded = await loadReference(reference, cwd)
+  return loaded.url
 }
 
 function normalizeError(error) {
@@ -270,10 +288,8 @@ function sniffOutputMediaType(bytes) {
 }
 
 function decodeBase64Image(value) {
-  const normalized = value.trim().replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').replace(/\s+/g, '')
-  if (!normalized || normalized.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) {
-    throw new Error('b64_json 不是合法的 Base64 图片数据。')
-  }
+  const normalized = normalizeBase64(value)
+  if (!normalized) throw new Error('b64_json 不是合法的 Base64 图片数据。')
   const bytes = Buffer.from(normalized, 'base64')
   if (bytes.length === 0) throw new Error('b64_json 内容为空。')
   return bytes
@@ -320,10 +336,13 @@ export function detectReferenceAlpha(bytes) {
   return undefined
 }
 
-function assertReferenceSupportsTransparency(dataUrl) {
-  const match = /^data:image\/[a-z0-9.+-]+;base64,(.*)$/is.exec(dataUrl)
-  if (!match) return
-  const bytes = Buffer.from(match[1].replace(/\s+/g, ''), 'base64')
+function assertReferenceSupportsTransparency(reference) {
+  let bytes = reference.bytes
+  if (!bytes) {
+    const match = /^data:image\/[a-z0-9.+-]+;base64,([\s\S]*)$/i.exec(reference.url)
+    if (!match) return
+    bytes = Buffer.from(match[1].replace(/\s+/g, ''), 'base64')
+  }
   if (detectReferenceAlpha(bytes) === false) {
     throw new Error('Seedream-5.0 的透明背景要求参考图本身带透明通道；当前参考图不含透明通道，请换一张带透明通道的图片或改用 Seedream-5.5。')
   }
@@ -341,8 +360,13 @@ function throwIfAborted(signal) {
   if (signal?.aborted) throw abortReason(signal)
 }
 
+function makeSecretRedactor(secret) {
+  return text => String(text ?? '').split(secret).join('[REDACTED]')
+}
+
 /** 用 node:https 发请求，避开内置 fetch 的隐式 300 秒超时；由传入的 signal 统一控制超时与取消。 */
-export function httpsPostJson(url, { headers = {}, body = '', signal } = {}) {
+export function httpsPostJson(url, { headers = {}, body = '', signal, maxBytes = MAX_RESPONSE_BYTES } = {}) {
+  const responseLimit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.trunc(maxBytes) : MAX_RESPONSE_BYTES
   return new Promise((resolve, reject) => {
     let settled = false
     const finish = (fn, value) => {
@@ -360,7 +384,19 @@ export function httpsPostJson(url, { headers = {}, body = '', signal } = {}) {
       signal,
     }, (response) => {
       const chunks = []
-      response.on('data', (chunk) => chunks.push(chunk))
+      let receivedBytes = 0
+      response.on('data', (chunk) => {
+        if (settled) return
+        receivedBytes += chunk.length
+        if (receivedBytes > responseLimit) {
+          const error = new Error('方舟生图响应超过大小上限（' + Math.ceil(responseLimit / (1024 * 1024)) + ' MB）')
+          error.code = 'ARK_IMAGE_RESPONSE_TOO_LARGE'
+          finish(reject, error)
+          response.destroy()
+          return
+        }
+        chunks.push(chunk)
+      })
       response.on('error', (error) => finish(reject, error))
       response.on('end', () => {
         if (!response.complete) {
@@ -427,7 +463,7 @@ function createDefaultModelGetter(config) {
   }
 }
 
-async function generate(ctx, args, exec, request = httpsPostJson, requestTimeoutMs = REQUEST_TIMEOUT_MS, getDefaultModel = () => DEFAULT_MODEL) {
+async function generate(ctx, args, exec, request = httpsPostJson, requestTimeoutMs = REQUEST_TIMEOUT_MS, getDefaultModel = () => DEFAULT_MODEL, maxResponseBytes = MAX_RESPONSE_BYTES) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw new Error('generate_image 的参数必须是一个对象。')
   }
@@ -496,10 +532,10 @@ async function generate(ctx, args, exec, request = httpsPostJson, requestTimeout
   const outputDir = optionalString(args.output_dir, 'output_dir') ?? 'generated-images'
 
   const cwd = await resolveCwd(ctx, exec)
-  const images = []
-  for (const reference of rawImages) images.push(await loadImageReference(reference, cwd))
+  const loadedReferences = await Promise.all(rawImages.map(reference => loadReference(reference, cwd)))
+  const images = loadedReferences.map(reference => reference.url)
   if (family === '5.0' && background === 'transparent') {
-    assertReferenceSupportsTransparency(images[0])
+    assertReferenceSupportsTransparency(loadedReferences[0])
   }
 
   let credential
@@ -512,6 +548,7 @@ async function generate(ctx, args, exec, request = httpsPostJson, requestTimeout
   if (!apiKey) {
     throw new Error('未找到火山方舟 API Key。请为 DSH 配置名为 ARK_API_KEY 的凭据（可在 ~/.dsh/.credentials.yaml 的 refs 下添加，或在启动 DSH 前设置同名环境变量），然后重试 generate_image；不要把密钥发到对话里。')
   }
+  const redactSecret = makeSecretRedactor(apiKey)
 
   const body = buildRequestBody({ model, prompt, images, size, outputFormat, background, watermark, maxImages })
   const timeoutMessage = '方舟生图请求超时（超过 ' + Math.round(requestTimeoutMs / 1000) + ' 秒）。请稍后重试，或降低 size / max_images。'
@@ -527,15 +564,17 @@ async function generate(ctx, args, exec, request = httpsPostJson, requestTimeout
       },
       body: JSON.stringify(body),
       signal,
+      maxBytes: maxResponseBytes,
     })
   } catch (error) {
     if (exec.signal?.aborted) throw abortReason(exec.signal)
+    if (error?.code === 'ARK_IMAGE_RESPONSE_TOO_LARGE') throw new Error(redactSecret(error.message))
     if (timeoutSignal.aborted || error?.name === 'TimeoutError' || error?.name === 'AbortError'
       || error?.cause?.name === 'TimeoutError' || error?.code === 'UND_ERR_HEADERS_TIMEOUT'
       || error?.code === 'UND_ERR_BODY_TIMEOUT') {
       throw new Error(timeoutMessage)
     }
-    throw new Error('无法连接方舟生图服务：' + (error?.message ?? String(error)))
+    throw new Error('无法连接方舟生图服务：' + redactSecret(error?.message ?? String(error)))
   }
 
   let rawText
@@ -546,7 +585,7 @@ async function generate(ctx, args, exec, request = httpsPostJson, requestTimeout
     if (timeoutSignal.aborted || error?.name === 'TimeoutError' || error?.name === 'AbortError') {
       throw new Error(timeoutMessage)
     }
-    throw new Error('读取方舟生图响应失败：' + (error?.message ?? String(error)))
+    throw new Error('读取方舟生图响应失败：' + redactSecret(error?.message ?? String(error)))
   }
   let json
   try {
@@ -556,8 +595,8 @@ async function generate(ctx, args, exec, request = httpsPostJson, requestTimeout
   }
   if (!response.ok) {
     const summary = responseErrorSummary(json, rawText)
-    const label = 'HTTP ' + response.status + (summary.code ? '，' + summary.code : '')
-    throw new Error('方舟生图请求失败（' + label + '）：' + (summary.message ?? '未知错误') + apiHint(response.status))
+    const label = redactSecret('HTTP ' + response.status + (summary.code ? '，' + summary.code : ''))
+    throw new Error('方舟生图请求失败（' + label + '）：' + redactSecret(summary.message ?? '未知错误') + apiHint(response.status))
   }
   if (json === undefined || json === null || typeof json !== 'object' || Array.isArray(json)) {
     throw new Error('方舟生图返回了无法解析的响应。')
@@ -565,7 +604,7 @@ async function generate(ctx, args, exec, request = httpsPostJson, requestTimeout
   const items = Array.isArray(json.data) ? json.data : []
   if (items.length === 0) {
     const summary = responseErrorSummary(json, rawText)
-    throw new Error('方舟生图未返回图片：' + (summary.code ? '[' + summary.code + '] ' : '') + (summary.message ?? '响应中没有 data 字段'))
+    throw new Error('方舟生图未返回图片：' + (summary.code ? '[' + redactSecret(summary.code) + '] ' : '') + redactSecret(summary.message ?? '响应中没有 data 字段'))
   }
 
   throwIfAborted(exec.signal)
@@ -590,7 +629,11 @@ async function generate(ctx, args, exec, request = httpsPostJson, requestTimeout
     }
     if (item.error) {
       const summary = normalizeError(item.error)
-      failed.push({ index, ...(summary.code ? { code: summary.code } : {}), message: summary.message ?? '单张图片生成失败' })
+      failed.push({
+        index,
+        ...(summary.code ? { code: redactSecret(summary.code) } : {}),
+        message: redactSecret(summary.message ?? '单张图片生成失败'),
+      })
       continue
     }
     if (typeof item.b64_json !== 'string' || !item.b64_json.trim()) {
@@ -609,8 +652,10 @@ async function generate(ctx, args, exec, request = httpsPostJson, requestTimeout
       try {
         await writeFile(filePath, data, { flag: 'wx' })
       } catch (error) {
+        if (exec.signal?.aborted) throw abortReason(exec.signal)
         throw new Error('保存图片到 ' + filePath + ' 失败：' + (error?.message ?? String(error)))
       }
+      throwIfAborted(exec.signal)
       const record = { path: filePath, name: fileName, mediaType, bytes: data.byteLength, originalBytes: data.byteLength }
       if (typeof item.size === 'string' && item.size.trim()) {
         record.size = item.size.trim()
@@ -630,7 +675,7 @@ async function generate(ctx, args, exec, request = httpsPostJson, requestTimeout
         const saved = await ctx.attachments.saveImage({ data, mediaType, name: fileName })
         const savedMediaType = saved?.mediaType
         if (typeof saved?.attachmentId === 'string'
-          && ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(savedMediaType)
+          && PREVIEW_MEDIA_TYPES.includes(savedMediaType)
           && Number.isFinite(saved.width) && Number.isFinite(saved.height)
           && Number.isFinite(saved.bytes)) {
           record.attachmentId = saved.attachmentId
@@ -648,12 +693,15 @@ async function generate(ctx, args, exec, request = httpsPostJson, requestTimeout
           record.previewError = '附件服务未返回完整的图片元数据'
         }
       } catch (error) {
+        if (exec.signal?.aborted) throw abortReason(exec.signal)
         const message = String(error?.message ?? error).replace(/\s+/g, ' ').trim()
         record.previewError = message ? message.slice(0, 240) : '附件服务拒绝了该图片'
       }
+      throwIfAborted(exec.signal)
       savedImages.push(record)
     } catch (error) {
-      failed.push({ index, message: String(error?.message ?? error) })
+      if (exec.signal?.aborted) throw abortReason(exec.signal)
+      failed.push({ index, message: redactSecret(error?.message ?? error) })
     }
   }
 
@@ -713,7 +761,7 @@ export function renderToolResult(_args, value) {
   for (const image of images) {
     const canShow = typeof image.attachmentId === 'string' && image.attachmentId
       && Number.isFinite(image.width) && Number.isFinite(image.height) && Number.isFinite(image.bytes)
-      && ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(image.mediaType)
+      && PREVIEW_MEDIA_TYPES.includes(image.mediaType)
     if (!canShow) continue
     blocks.push({
       type: 'image',
@@ -765,6 +813,9 @@ export function apply(ctx, config = {}, options = {}) {
   const requestTimeoutMs = Number.isFinite(options?.requestTimeoutMs) && options.requestTimeoutMs > 0
     ? options.requestTimeoutMs
     : REQUEST_TIMEOUT_MS
+  const maxResponseBytes = Number.isFinite(options?.maxResponseBytes) && options.maxResponseBytes > 0
+    ? Math.trunc(options.maxResponseBytes)
+    : MAX_RESPONSE_BYTES
   const getDefaultModel = createDefaultModelGetter(config)
   const tool = {
     name: 'generate_image',
@@ -778,7 +829,7 @@ export function apply(ctx, config = {}, options = {}) {
     isConcurrencySafe: () => true,
     presentCall: args => presentCall(args, getDefaultModel),
     async execute(args, exec) {
-      return generate(ctx, args, exec, request, requestTimeoutMs, getDefaultModel)
+      return generate(ctx, args, exec, request, requestTimeoutMs, getDefaultModel, maxResponseBytes)
     },
   }
   ctx.effect(() => ctx.tools.register(tool))

@@ -1,5 +1,5 @@
 .DS_Store
 node_modules/
 generated-images/
-test/smoke-last.png
+test/smoke-last.*
 *.log

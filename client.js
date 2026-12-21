@@ -18,6 +18,7 @@ window.__ModuleLoader__.load({
     const CUSTOM_ERROR_ID = 'dsh-ark-image-custom-error'
     const HINT_ID = 'dsh-ark-image-model-hint'
     const NOTICE_ID = 'dsh-ark-image-model-notice'
+    const CONFLICT_TEXT_ID = 'dsh-ark-image-conflict-text'
     const PRESETS = [
       { id: DEFAULT_MODEL, labelKey: 'config.preset55' },
       { id: 'doubao-seedream-5-0-pro-260628', labelKey: 'config.preset50pro' },
@@ -49,7 +50,9 @@ window.__ModuleLoader__.load({
       '.dshArkImgBtnPrimary:hover:not(:disabled){background:var(--dsw-alias-brand-primary);opacity:.9}',
       '.dshArkImgNoticeSuccess{color:var(--dsw-alias-state-success-primary)}',
       '.dshArkImgNoticeError{color:var(--dsw-alias-state-error-primary)}',
-      '.dshArkImgNotice:empty{display:none}',
+      '.dshArkImgNotice:empty{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}',
+      '.dshArkImgConflict{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2)}',
+      '.dshArkImgConflictText{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary)}',
     ].join('')
 
     const zh = {
@@ -78,7 +81,10 @@ window.__ModuleLoader__.load({
       'config.resetDone': '已恢复为默认模型。',
       'config.rejected': '操作未生效：配置可能已被其他窗口修改，请确认当前值后重试。',
       'config.failed': '操作失败，请检查连接或稍后重试。',
-      'config.conflict': '配置已在别处更新。当前未保存的草稿仍然保留，请确认后重试。',
+      'config.conflict': '配置已在别处更新。当前未保存的草稿仍然保留，请选择用草稿覆盖，或放弃草稿并载入最新配置。',
+      'config.conflictOverwrite': '用草稿覆盖',
+      'config.conflictDiscard': '放弃草稿并载入最新',
+      'config.overwriting': '覆盖中…',
     }
 
     const en = {
@@ -107,19 +113,40 @@ window.__ModuleLoader__.load({
       'config.resetDone': 'Restored the default model.',
       'config.rejected': 'The change was not applied. The configuration may have changed in another window; check the current value and retry.',
       'config.failed': 'The operation failed. Check your connection and try again.',
-      'config.conflict': 'The configuration changed elsewhere. Your unsaved draft was kept; review it and try again.',
+      'config.conflict': 'The configuration changed elsewhere. Your unsaved draft has been kept. Overwrite with your draft, or discard your draft and load the latest configuration.',
+      'config.conflictOverwrite': 'Overwrite with draft',
+      'config.conflictDiscard': 'Discard draft and load latest',
+      'config.overwriting': 'Overwriting…',
     }
+
+    let cssUsers = 0
+    let cssTag = null
 
     function ensureCss() {
       if (typeof document === 'undefined') return () => {}
-      if (document.querySelector('style[data-plugin-css="' + CSS_ID + '"]') !== null) return () => {}
-      const tag = document.createElement('style')
-      tag.dataset.plugin = 'dsh-ark-image'
-      tag.dataset.pluginCss = CSS_ID
-      tag.textContent = css
-      document.head.appendChild(tag)
+      if (cssUsers === 0) {
+        const existing = document.querySelector('style[data-plugin-css="' + CSS_ID + '"]')
+        if (existing) {
+          cssTag = existing
+        } else {
+          const tag = document.createElement('style')
+          tag.dataset.plugin = 'dsh-ark-image'
+          tag.dataset.pluginCss = CSS_ID
+          tag.textContent = css
+          document.head.appendChild(tag)
+          cssTag = tag
+        }
+      }
+      cssUsers += 1
+      let released = false
       return () => {
-        tag.remove()
+        if (released) return
+        released = true
+        cssUsers = Math.max(0, cssUsers - 1)
+        if (cssUsers === 0 && cssTag) {
+          cssTag.remove()
+          cssTag = null
+        }
       }
     }
 
@@ -130,6 +157,13 @@ window.__ModuleLoader__.load({
     function savedModel(state) {
       const raw = state && state.value && typeof state.value.defaultModel === 'string'
         ? state.value.defaultModel.trim()
+        : ''
+      return raw || baseModel(state)
+    }
+
+    function baseModel(state) {
+      const raw = state && state.base && typeof state.base.defaultModel === 'string'
+        ? state.base.defaultModel.trim()
         : ''
       return raw || DEFAULT_MODEL
     }
@@ -146,61 +180,91 @@ window.__ModuleLoader__.load({
       const [customValue, setCustomValue] = useState(savedIsPreset ? '' : saved)
       const [busy, setBusy] = useState(null)
       const [notice, setNotice] = useState(null)
+      const [conflict, setConflict] = useState(false)
       const hydratedRef = useRef(false)
-      // 仅用于“恢复默认”：这是本表单发起的改动，成功后的新配置应同步覆盖草稿。
-      const acceptSavedRef = useRef(false)
+      const lastObservedRef = useRef(null)
+      // “恢复默认”会让已保存值回到 base 配置；记录期望值并只在匹配时放行一次同步。
+      const acceptSavedRef = useRef(null)
       const revision = state ? state.revision : undefined
       const status = state ? state.status : undefined
       const draft = selected === CUSTOM ? customValue.trim() : selected
       const dirty = draft !== saved
+      const resetTarget = baseModel(state)
       const overridden = hasOwn(state && state.user, 'defaultModel')
       const requiredError = Boolean(notice && notice.key === 'config.required')
 
-      // 宿主保存成功或外部改动配置后，用新的已保存值同步表单；普通输入不会触发这个 effect。
-      useEffect(() => {
-        if (status !== 'ready') return
-        if (hydratedRef.current && dirty && !acceptSavedRef.current) {
-          setNotice({ kind: 'error', key: 'config.conflict' })
-          return
-        }
-        hydratedRef.current = true
-        acceptSavedRef.current = false
-        if (PRESET_IDS.has(saved)) {
-          setSelected(saved)
+      function syncDraft(model) {
+        if (PRESET_IDS.has(model)) {
+          setSelected(model)
           setCustomValue('')
         } else {
           setSelected(CUSTOM)
-          setCustomValue(saved)
+          setCustomValue(model)
         }
-        setNotice(previous => (previous && previous.key === 'config.conflict' ? null : previous))
-      }, [saved, revision, status])
+      }
 
-      const canSave = writable && busy === null && dirty
-
-      async function persist(ops, successKey, mode) {
-        if (!form || !writable || busy !== null) return
-        setBusy(mode)
-        setNotice(null)
-        let ok = false
-        if (mode === 'reset') acceptSavedRef.current = true
-        try {
-          ok = await form.mutate(ops, revision)
-        } catch (_error) {
-          acceptSavedRef.current = false
-          setBusy(null)
-          setNotice({ kind: 'error', key: 'config.failed' })
+      // 普通输入不会触发这个 effect；只有宿主保存成功或外部改动（saved/revision 真正变化）时才同步或提示冲突。
+      useEffect(() => {
+        if (status !== 'ready') return
+        const previous = lastObservedRef.current
+        lastObservedRef.current = { saved, revision }
+        const acceptedSaved = acceptSavedRef.current !== null && saved === acceptSavedRef.current
+        if (acceptedSaved) acceptSavedRef.current = null
+        if (!hydratedRef.current) {
+          hydratedRef.current = true
+          syncDraft(saved)
+          setConflict(false)
           return
         }
-        if (!ok) acceptSavedRef.current = false
+        const changed = previous === null || previous.saved !== saved || previous.revision !== revision
+        if (!changed) return
+        if (dirty && !acceptedSaved) {
+          setConflict(true)
+          setNotice(null)
+          return
+        }
+        syncDraft(saved)
+        setConflict(false)
+      }, [saved, revision, status])
+
+      // 冲突期间如果用户把草稿改回与最新配置一致，就不再需要冲突操作。
+      useEffect(() => {
+        if (status === 'ready' && conflict && !dirty) setConflict(false)
+      }, [conflict, dirty, status])
+
+      const canSave = writable && busy === null && dirty && !conflict
+
+      async function persist(ops, successKey, mode) {
+        if (!form || !writable || busy !== null) return false
+        setBusy(mode)
+        setNotice(null)
+        if (mode === 'reset') acceptSavedRef.current = resetTarget
+        let ok = false
+        try {
+          ok = await form.mutate(ops, revision)
+        } catch (error) {
+          if (mode === 'reset') acceptSavedRef.current = null
+          console.warn('[dsh-ark-image] config mutation failed', error)
+          setBusy(null)
+          setNotice({ kind: 'error', key: 'config.failed' })
+          return false
+        }
+        if (!ok) {
+          if (mode === 'reset') acceptSavedRef.current = null
+          setBusy(null)
+          setNotice({ kind: 'error', key: 'config.rejected' })
+          return false
+        }
         setBusy(null)
-        setNotice(ok
-          ? { kind: 'success', key: successKey }
-          : { kind: 'error', key: 'config.rejected' })
+        setConflict(false)
+        setNotice({ kind: 'success', key: successKey })
+        return true
       }
 
       async function onSubmit(event) {
         if (event && typeof event.preventDefault === 'function') event.preventDefault()
-        if (!writable || busy !== null) return
+        if (!writable || busy !== null || conflict) return
+        if (!dirty) return
         if (!draft) {
           setNotice({ kind: 'error', key: 'config.required' })
           return
@@ -209,8 +273,26 @@ window.__ModuleLoader__.load({
       }
 
       async function onReset() {
-        if (!writable || busy !== null || !overridden) return
+        if (!writable || busy !== null || conflict || !overridden) return
         await persist([{ op: 'unset', path: ['defaultModel'] }], 'config.resetDone', 'reset')
+      }
+
+      async function onOverwrite() {
+        if (!writable || busy !== null || !conflict) return
+        if (!draft) {
+          setNotice({ kind: 'error', key: 'config.required' })
+          return
+        }
+        await persist([{ op: 'set', path: ['defaultModel'], value: draft }], 'config.saved', 'overwrite')
+      }
+
+      function onDiscardDraft() {
+        if (busy !== null) return
+        acceptSavedRef.current = null
+        syncDraft(saved)
+        hydratedRef.current = true
+        setConflict(false)
+        setNotice(null)
       }
 
       if (!form || !state) {
@@ -280,6 +362,33 @@ window.__ModuleLoader__.load({
         h('p', { className: 'dshArkImgHint', id: HINT_ID }, t('config.flowHint')),
         h('p', { className: 'dshArkImgHint' }, t('config.credentialHint')),
         writable ? null : h('p', { className: 'dshArkImgHint', role: 'status' }, t('config.readonly')),
+        conflict
+          ? h('div', {
+              className: 'dshArkImgConflict',
+              role: 'group',
+              'aria-labelledby': CONFLICT_TEXT_ID,
+            },
+              h('p', {
+                id: CONFLICT_TEXT_ID,
+                className: 'dshArkImgConflictText',
+                role: 'alert',
+              }, t('config.conflict')),
+              h('div', { className: 'dshArkImgActions' },
+                h('button', {
+                  type: 'button',
+                  className: 'dshArkImgBtn',
+                  disabled: !writable || busy !== null,
+                  onClick: onOverwrite,
+                }, busy === 'overwrite' ? t('config.overwriting') : t('config.conflictOverwrite')),
+                h('button', {
+                  type: 'button',
+                  className: 'dshArkImgBtn',
+                  disabled: busy !== null,
+                  onClick: onDiscardDraft,
+                }, t('config.conflictDiscard')),
+              ),
+            )
+          : null,
         h('div', { className: 'dshArkImgActions' },
           h('button', {
             type: 'submit',
@@ -289,7 +398,7 @@ window.__ModuleLoader__.load({
           h('button', {
             type: 'button',
             className: 'dshArkImgBtn',
-            disabled: !writable || busy !== null || !overridden,
+            disabled: !writable || busy !== null || !overridden || conflict,
             onClick: onReset,
           }, busy === 'reset' ? t('config.resetting') : t('config.reset')),
         ),

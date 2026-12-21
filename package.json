@@ -1,6 +1,6 @@
 {
   "name": "dsh-ark-image",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "description": "Generate and edit images with Volcengine Ark Seedream from DeepSeek Harness.",
   "type": "module",
@@ -28,6 +28,13 @@
         "@deepseek-ai/dsh-client-ui-plugin-manager"
       ]
     }
+  },
+  "scripts": {
+    "test": "node --test test/plugin.test.mjs test/client.test.mjs",
+    "smoke": "node test/smoke.mjs"
+  },
+  "engines": {
+    "node": ">=22"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.20.1"

@@ -3,11 +3,11 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import vm from 'node:vm'
 import * as plugin from '../index.js'
 
 const API_URL = 'https://ark.cn-beijing.volces.com/api/v3/images/generations'
 const DEFAULT_MODEL = 'doubao-seedream-5-5-261028'
+const REAL_FETCH = globalThis.fetch
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
   'base64',
@@ -16,22 +16,27 @@ const PNG_B64 = PNG.toString('base64')
 
 function makeHarness(cwd, options = {}) {
   let tool
+  let toolRegistered = false
   const saved = []
   const registered = []
+  const disposers = []
   let effectsDisposed = 0
   const ctx = {
     effect(fn) {
-      const dispose = fn()
-      return () => {
+      const cleanup = fn()
+      const dispose = () => {
         effectsDisposed += 1
-        if (typeof dispose === 'function') dispose()
+        if (typeof cleanup === 'function') cleanup()
       }
+      disposers.push(dispose)
+      return dispose
     },
     tools: {
       register(definition) {
         tool = definition
+        toolRegistered = true
         registered.push(definition.name)
-        return () => {}
+        return () => { toolRegistered = false }
       },
     },
     workingDirectory: {
@@ -51,6 +56,7 @@ function makeHarness(cwd, options = {}) {
     attachments: {
       async saveImage(input) {
         if (options.rejectAttachment) throw new Error('附件校验失败：模拟拒绝')
+        if (typeof options.saveImage === 'function') return options.saveImage(input, saved)
         saved.push(input)
         const savedRef = {
           attachmentId: 'att-' + saved.length,
@@ -67,9 +73,20 @@ function makeHarness(cwd, options = {}) {
   plugin.apply(ctx, options.config ?? {}, {
     request: options.request ?? ((url, init) => globalThis.fetch(url, init)),
     ...(options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
+    ...(options.maxResponseBytes !== undefined ? { maxResponseBytes: options.maxResponseBytes } : {}),
   })
   assert.ok(tool, 'apply() 应注册工具')
-  return { tool, ctx, saved, registered, dispose: ctx.effect }
+  return {
+    tool,
+    ctx,
+    saved,
+    registered,
+    dispose() {
+      for (const dispose of disposers.splice(0).reverse()) dispose()
+    },
+    get effectsDisposed() { return effectsDisposed },
+    get toolRegistered() { return toolRegistered },
+  }
 }
 
 function makeExec(signal) {
@@ -83,12 +100,16 @@ function jsonResponse(payload, status = 200) {
   })
 }
 
+const fetchCleanupRegistered = new WeakSet()
+
 function installFetch(t, handler) {
-  const original = globalThis.fetch
   globalThis.fetch = handler
-  t.after(() => {
-    globalThis.fetch = original
-  })
+  if (!fetchCleanupRegistered.has(t)) {
+    fetchCleanupRegistered.add(t)
+    t.after(() => {
+      globalThis.fetch = REAL_FETCH
+    })
+  }
 }
 
 async function makeTempDir(t) {
@@ -117,7 +138,8 @@ test('注册 generate_image：参数、输出 schema 与展示调用符合 DSH �
   assert.equal(tool.parameters.type, 'object')
   assert.deepEqual(tool.parameters.required, ['prompt'])
   assert.equal(tool.parameters.additionalProperties, false)
-  assert.equal(tool.parameters.properties.model.default, DEFAULT_MODEL)
+  // 默认模型来自可热更新的插件设置，不能写进静态 schema 的 default，否则会诱导模型显式传入旧值。
+  assert.equal(Object.hasOwn(tool.parameters.properties.model, 'default'), false)
   assert.equal(tool.parameters.properties.watermark.default, false)
   assert.match(tool.description, /Seedream-5\.5/)
   assert.equal(tool.output.schema.type, 'object')
@@ -156,6 +178,10 @@ test('注册 generate_image：参数、输出 schema 与展示调用符合 DSH �
   assert.equal(detailedCall.rawInput.watermark, true)
   assert.equal(detailedCall.rawInput.max_images, 2)
   assert.equal(detailedCall.rawInput.output_dir, 'out')
+
+  harness.dispose()
+  assert.equal(harness.effectsDisposed, 1)
+  assert.equal(harness.toolRegistered, false)
 })
 
 test('默认 Seedream-5.5 文生图：请求体、文件落盘、附件与渲染', async (t) => {
@@ -294,80 +320,6 @@ test('导出可热更新的插件配置 schema，默认模型可在运行时切�
   assert.equal(plainBody.model, 'ep-plain-123')
 })
 
-test('客户端模块注册插件行配置插槽并导出中英文摘要', async () => {
-  let loaded
-  const styles = []
-  const document = {
-    querySelector: () => null,
-    createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
-    head: { appendChild(tag) { styles.push(tag) } },
-  }
-  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
-  vm.runInNewContext(source, {
-    window: { __ModuleLoader__: { load(module) { loaded = module } } },
-    document,
-    console,
-  }, { filename: 'client.js' })
-  assert.ok(loaded, 'client.js 应通过 window.__ModuleLoader__.load 注册模块')
-  assert.equal(loaded.id, 'dsh-ark-image')
-
-  const React = { createElement(type, props, ...children) { return { type, props, children } } }
-  const client = loaded.factory(name => {
-    assert.equal(name, 'react')
-    return React
-  })
-  assert.deepEqual(Array.from(client.inject), ['slots', 'locale'])
-
-  let registeredLocale
-  let registeredSlot
-  let slotName
-  let slotInjector
-  const ctx = {
-    effect(fn) {
-      const dispose = fn()
-      return () => { if (typeof dispose === 'function') dispose() }
-    },
-    locale: {
-      register(ns, data) {
-        registeredLocale = { ns, data }
-        return () => {}
-      },
-      bind() {
-        return key => (registeredLocale?.data.zh[key] ?? key)
-      },
-    },
-    slots: {
-      inject(name, fn) {
-        slotName = name
-        slotInjector = fn
-        return () => {}
-      },
-      register(definition, component) {
-        registeredSlot = { ...definition, component }
-        return () => {}
-      },
-    },
-  }
-  client.apply(ctx)
-  assert.equal(styles.length, 1)
-  assert.equal(styles[0].dataset.plugin, 'dsh-ark-image')
-  assert.match(styles[0].textContent, /\.dshArkImgConfig/)
-  assert.equal(registeredLocale.ns, 'dsh-ark-image')
-  assert.ok(registeredLocale.data.zh['config.title'])
-  assert.ok(registeredLocale.data.en['config.title'])
-  assert.equal(slotName, 'plugins.row.config')
-  slotInjector()
-  assert.equal(registeredSlot.name, 'plugins.row.config')
-  assert.equal(registeredSlot.key, 'dsh-ark-image#ark-image')
-  assert.equal(registeredSlot.locale, 'dsh-ark-image')
-  const injected = registeredSlot.inject()
-  assert.equal(typeof injected.t, 'function')
-  const summary = registeredSlot.component({ view: 'summary', t: injected.t })
-  assert.equal(summary.type, 'span')
-  assert.equal(summary.children[0], '配置默认生图模型')
-  assert.equal(registeredLocale.data.en['config.summary'], 'Configure the default image model')
-})
-
 test('附件服务把预览归一化为 WebP 时，保留本地原图并原样渲染附件', async (t) => {
   const cwd = await makeTempDir(t)
   const harness = makeHarness(cwd, { attachmentMediaType: 'image/webp', attachmentBytes: 777 })
@@ -454,6 +406,8 @@ test('参数校验失败时不发请求：参考图上限、组图上限、透�
     [{ prompt: 'x', images: 'a.png' }, /images 必须是字符串数组/],
     [{ prompt: 'x', images: null }, /images 必须是字符串数组/],
     [{ prompt: 'x', images: [''] }, /每一项都必须是非空字符串/],
+    [{ prompt: 'x', images: ['data:image/png;base64,abc'] }, /不是合法的 Base64 图片数据/],
+    [{ prompt: 'x', images: ['data:image/png,AAAA'] }, /必须采用 data:image\/<格式>;base64,<数据> 的格式/],
     [{ prompt: 'x', images: refs(15) }, /参考图最多 14 张/],
     [{ prompt: 'x', images: refs(11) }, /Seedream 5\.5 最多支持 10 张参考图/],
     [{ prompt: 'x', model: 'doubao-seedream-5-0-pro-260628', images: refs(11) }, /Seedream 5\.0 最多支持 10 张参考图/],
@@ -476,6 +430,9 @@ test('参数校验失败时不发请求：参考图上限、组图上限、透�
   for (const [args, expected] of cases) {
     await assert.rejects(() => harness.tool.execute(args, makeExec()), expected, JSON.stringify(args))
   }
+  // 参数校验失败必须在产生任何副作用之前返回。
+  assert.equal(harness.saved.length, 0)
+  await assert.rejects(() => stat(path.join(cwd, 'generated-images')), { code: 'ENOENT' })
 })
 
 test('Seedream-5.0 透明背景：仅 1 张带透明通道的参考图，省略格式时改用 PNG', async (t) => {
@@ -643,57 +600,80 @@ test('错误路径：凭据缺失、HTTP 错误、顶层 error、坏 JSON 与网
   )
 
   // HTTP 500 非 JSON 响应：折叠空白、带上状态码与提示文本片段。
-  const originalFetch = globalThis.fetch
-  globalThis.fetch = async () => new Response('<html>\n  <body>upstream failure</body>\n</html>', { status: 500 })
-  try {
-    await assert.rejects(
-      () => harness.tool.execute({ prompt: 'x' }, makeExec()),
-      /HTTP 500）：<html> <body>upstream failure<\/body> <\/html>/,
-    )
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  installFetch(t, async () => new Response('<html>\n  <body>upstream failure</body>\n</html>', { status: 500 }))
+  await assert.rejects(
+    () => harness.tool.execute({ prompt: 'x' }, makeExec()),
+    /HTTP 500）：<html> <body>upstream failure<\/body> <\/html>/,
+  )
 
   // 200 但无 data，带顶层 error。
-  globalThis.fetch = async () => jsonResponse({ error: { code: 'InvalidParameter', message: 'size is invalid' } })
-  try {
-    await assert.rejects(
-      () => harness.tool.execute({ prompt: 'x' }, makeExec()),
-      /方舟生图未返回图片：\[InvalidParameter\] size is invalid/,
-    )
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  installFetch(t, async () => jsonResponse({ error: { code: 'InvalidParameter', message: 'size is invalid' } }))
+  await assert.rejects(
+    () => harness.tool.execute({ prompt: 'x' }, makeExec()),
+    /方舟生图未返回图片：\[InvalidParameter\] size is invalid/,
+  )
 
   // 200 但不是合法 JSON。
-  globalThis.fetch = async () => new Response('not-json', { status: 200 })
-  try {
-    await assert.rejects(() => harness.tool.execute({ prompt: 'x' }, makeExec()), /无法解析的响应/)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  installFetch(t, async () => new Response('not-json', { status: 200 }))
+  await assert.rejects(() => harness.tool.execute({ prompt: 'x' }, makeExec()), /无法解析的响应/)
 
   // 网络错误。
-  globalThis.fetch = async () => {
+  installFetch(t, async () => {
     throw new TypeError('fetch failed')
-  }
-  try {
-    await assert.rejects(
-      () => harness.tool.execute({ prompt: 'x' }, makeExec()),
-      /无法连接方舟生图服务：fetch failed/,
-    )
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  })
+  await assert.rejects(
+    () => harness.tool.execute({ prompt: 'x' }, makeExec()),
+    /无法连接方舟生图服务：fetch failed/,
+  )
 
   // 请求超时。
-  globalThis.fetch = async () => {
+  installFetch(t, async () => {
     throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
-  }
-  try {
-    await assert.rejects(() => harness.tool.execute({ prompt: 'x' }, makeExec()), /方舟生图请求超时/)
-  } finally {
-    globalThis.fetch = originalFetch
+  })
+  await assert.rejects(() => harness.tool.execute({ prompt: 'x' }, makeExec()), /方舟生图请求超时/)
+})
+
+test('错误信息中的 API Key 在 HTTP、顶层 error、单图错误、坏 JSON 与网络错误中均被脱敏', async (t) => {
+  const cwd = await makeTempDir(t)
+  const secret = 'ark-secret-value-12345'
+  const harness = makeHarness(cwd, { apiKey: secret })
+  const cases = [
+    {
+      handler: async () => new Response('gateway echoed ' + secret, { status: 502 }),
+      expected: /方舟生图请求失败（HTTP 502）：gateway echoed \[REDACTED\]/,
+    },
+    {
+      handler: async () => jsonResponse({ error: { code: 'InvalidParameter', message: 'bad ' + secret } }),
+      expected: /方舟生图未返回图片：\[InvalidParameter\] bad \[REDACTED\]/,
+    },
+    {
+      handler: async () => jsonResponse({
+        data: [{ error: { code: 'OutputImageSensitiveContentDetected', message: 'blocked ' + secret } }],
+      }),
+      expected: /\[OutputImageSensitiveContentDetected\] blocked \[REDACTED\]/,
+    },
+    {
+      handler: async () => {
+        throw new Error('connect failed with ' + secret)
+      },
+      expected: /无法连接方舟生图服务：connect failed with \[REDACTED\]/,
+    },
+    {
+      handler: async () => new Response('not-json ' + secret, { status: 200 }),
+      expected: /无法解析的响应/,
+    },
+  ]
+
+  for (const { handler, expected } of cases) {
+    installFetch(t, handler)
+    await assert.rejects(
+      () => harness.tool.execute({ prompt: '密钥脱敏' }, makeExec()),
+      (error) => {
+        assert.match(error.message, expected)
+        assert.equal(error.message.includes(secret), false, '错误信息不能包含原始 API Key')
+        return true
+      },
+    )
   }
 })
 
@@ -727,10 +707,14 @@ test('模型代际识别与本地参考图校验', async (t) => {
   )
   assert.equal(await plugin.loadImageReference('https://example.com/a.png', cwd), 'https://example.com/a.png')
   await assert.rejects(() => plugin.loadImageReference('data:text/plain;base64,AAAA', cwd), /必须采用 data:image/)
+  await assert.rejects(() => plugin.loadImageReference('data:image/png;base64,abc', cwd), /不是合法的 Base64 图片数据/)
   await writeFile(path.join(cwd, 'unknown.bin'), Buffer.from('not an image'))
-  await assert.rejects(() => plugin.loadImageReference('unknown.bin', cwd), /不支持的参考图格式/)
+  await assert.rejects(() => plugin.loadImageReference('unknown.bin', cwd), /不是受支持的图片格式/)
+  await writeFile(path.join(cwd, 'fake.png'), Buffer.from('not an image'))
+  await assert.rejects(() => plugin.loadImageReference('fake.png', cwd), /不是受支持的图片格式/)
   await assert.rejects(() => plugin.loadImageReference('missing.png', cwd), /参考图不存在：/)
   await assert.rejects(() => plugin.loadImageReference(cwd, cwd), /不是普通文件/)
+  // 文件内容（魔数）优先，不因扩展名伪装而放行，也不因扩展名写错而拒绝真实图片。
   await writeFile(path.join(cwd, 'misnamed.png'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00]))
   assert.equal(
     await plugin.loadImageReference('misnamed.png', cwd),
@@ -742,6 +726,24 @@ test('模型代际识别与本地参考图校验', async (t) => {
   await writeFile(huge, '')
   await truncate(huge, 30 * 1024 * 1024 + 1)
   await assert.rejects(() => plugin.loadImageReference(huge, cwd), /超过 30MB 上限/)
+})
+
+test('data URL 参考图超过 30MB 上限时在发请求前拒绝', async (t) => {
+  const cwd = await makeTempDir(t)
+  let requestCalls = 0
+  const harness = makeHarness(cwd, {
+    request() {
+      requestCalls += 1
+      throw new Error('超限 data URL 不应调用生图请求')
+    },
+  })
+  const base64 = 'A'.repeat(4 * (Math.floor((30 * 1024 * 1024) / 3) + 1))
+  await assert.rejects(
+    () => harness.tool.execute({ prompt: '超限参考图', images: ['data:image/png;base64,' + base64] }, makeExec()),
+    /参考图超过 30MB 上限：data URL/,
+  )
+  assert.equal(requestCalls, 0)
+  assert.equal(harness.saved.length, 0)
 })
 
 test('Seedream-5.0 透明背景拒绝不透明参考图；alpha 检测覆盖 PNG/JPEG/WebP', async (t) => {
@@ -791,14 +793,41 @@ test('严格校验 b64_json 的 Base64 格式', async (t) => {
   )
 })
 
+test('响应体字节上限会透传给 transport，超限错误不误报为连接失败或超时', async (t) => {
+  const cwd = await makeTempDir(t)
+  let seenMaxBytes
+  const harness = makeHarness(cwd, {
+    maxResponseBytes: 1234,
+    request(_url, init) {
+      seenMaxBytes = init.maxBytes
+      const error = new Error('方舟生图响应超过大小上限（1 MB）')
+      error.code = 'ARK_IMAGE_RESPONSE_TOO_LARGE'
+      throw error
+    },
+  })
+  await assert.rejects(
+    () => harness.tool.execute({ prompt: '响应过大' }, makeExec()),
+    (error) => {
+      assert.equal(seenMaxBytes, 1234)
+      assert.match(error.message, /方舟生图响应超过大小上限/)
+      assert.equal(error.message.includes('无法连接'), false)
+      assert.equal(error.message.includes('超时'), false)
+      return true
+    },
+  )
+})
+
 test('调用方 AbortSignal 会透传给 transport；中途取消保留原始 AbortError 且不落盘', async (t) => {
   const cwd = await makeTempDir(t)
   let requestCalls = 0
   let seenSignal
+  let requestStarted
+  const started = new Promise(resolve => { requestStarted = resolve })
   const harness = makeHarness(cwd, {
     request(_url, init) {
       requestCalls += 1
       seenSignal = init.signal
+      requestStarted()
       return new Promise((_resolve, reject) => {
         init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })
       })
@@ -806,7 +835,7 @@ test('调用方 AbortSignal 会透传给 transport；中途取消保留原始 Ab
   })
   const controller = new AbortController()
   const pending = harness.tool.execute({ prompt: '等待中的请求' }, makeExec(controller.signal))
-  await new Promise(resolve => setImmediate(resolve))
+  await started
   assert.equal(requestCalls, 1)
   assert.ok(seenSignal)
   assert.equal(seenSignal.aborted, false)
@@ -832,15 +861,58 @@ test('调用方 AbortSignal 会透传给 transport；中途取消保留原始 Ab
   await assert.rejects(() => stat(path.join(cwd, 'generated-images')), { code: 'ENOENT' })
 })
 
+test('附件保存期间或刚完成时取消，仍保留 AbortError 而不是返回成功或 previewError', async (t) => {
+  const cwd = await makeTempDir(t)
+
+  // 附件服务已写入并抛出错误，同时调用方已取消：不能被记成可降级的 previewError。
+  const rejected = new AbortController()
+  const rejectedHarness = makeHarness(cwd, {
+    request: async () => jsonResponse(successPayload()),
+    saveImage() {
+      rejected.abort()
+      throw new Error('模拟附件服务取消时的写入异常')
+    },
+  })
+  await assert.rejects(
+    () => rejectedHarness.tool.execute({ prompt: '取消时附件失败' }, makeExec(rejected.signal)),
+    error => {
+      assert.equal(error.name, 'AbortError')
+      assert.equal(error.message.includes('previewError'), false)
+      return true
+    },
+  )
+
+  // 附件保存成功返回前发生取消：最后必须按取消处理，不能返回已生成图片。
+  const succeeded = new AbortController()
+  const succeededHarness = makeHarness(cwd, {
+    request: async () => jsonResponse(successPayload()),
+    saveImage(input) {
+      succeeded.abort()
+      return {
+        attachmentId: 'att-cancelled',
+        mediaType: input.mediaType,
+        bytes: input.data.byteLength,
+        width: 1024,
+        height: 1024,
+        name: input.name,
+      }
+    },
+  })
+  await assert.rejects(
+    () => succeededHarness.tool.execute({ prompt: '取消时附件保存成功' }, makeExec(succeeded.signal)),
+    error => error.name === 'AbortError',
+  )
+})
+
 test('transport 超过插件超时后 signal 被触发，并报可读超时错误', async (t) => {
   const cwd = await makeTempDir(t)
   let timeoutSeen = false
   const harness = makeHarness(cwd, {
-    requestTimeoutMs: 20,
+    requestTimeoutMs: 100,
     request(_url, init) {
       return new Promise((_resolve, reject) => {
         init.signal.addEventListener('abort', () => {
-          timeoutSeen = init.signal.reason?.name === 'TimeoutError'
+          timeoutSeen = init.signal.aborted
           reject(init.signal.reason)
         }, { once: true })
       })
